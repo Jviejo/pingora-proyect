@@ -144,10 +144,10 @@ TCP puros configurables:
 PROXY_TCP_FORWARDS="0.0.0.0:6432=127.0.0.1:5432,0.0.0.0:6379=127.0.0.1:6380" cargo run --release
 ```
 
-Ejemplo con un Postgres en Docker (`academy-postgres`, puerto 5432):
+Ejemplo con un Postgres en Docker (puerto 5432):
 
 ```bash
-PGPASSWORD=admin123 psql -h 127.0.0.1 -p 6432 -U admin -d academy_db
+PGPASSWORD=<password> psql -h 127.0.0.1 -p 6432 -U <usuario> -d <base_de_datos>
 ```
 
 El cliente se conecta al proxy en `:6432` y este tunela los bytes al

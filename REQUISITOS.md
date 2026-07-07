@@ -135,7 +135,7 @@ curl --resolve app.local:8443:127.0.0.1 --cacert certs/ca.crt https://app.local:
 openssl s_client -connect 127.0.0.1:9443 -servername api.local </dev/null | grep subject=
 
 # A6 — Postgres a través del proxy
-psql -h 127.0.0.1 -p 6432 -U admin -d academy_db -c "select 1;"
+psql -h 127.0.0.1 -p 6432 -U <usuario> -d <base_de_datos> -c "select 1;"
 
 # A7 — gRPC a través del proxy (TLS+SNI) responde correctamente
 
