@@ -1,0 +1,39 @@
+# Configuración de destinos del proxy — hot reload activo:
+# los cambios en este fichero se aplican en ~2 s sin reiniciar.
+#
+# En caliente:   rutas l7/l4, backends de pools, upstream de forwards, limits.
+# Con reinicio:  puertos de escucha y pools NUEVOS (sus health checks se
+#                registran al arranque). El reinicio es graceful (SIGQUIT).
+
+limits:
+  rate_per_ip: 0            # req/s por IP; 0 = desactivado
+
+# Pools balanceados (round-robin + health check TCP cada 1 s).
+pools:
+  app:
+    - 127.0.0.1:8081
+    - 127.0.0.1:8082
+
+# Rutas L7 (listeners :8088 http y :8443 https). Clave = hostname (SNI/Host).
+# Cada ruta lleva `addr` (upstream fijo) o `pool` (balanceado), y opcionales:
+#   tls: true    — conexión TLS hacia el backend
+#   sni: "..."   — SNI a presentar al backend (con tls)
+#   h2: true     — HTTP/2 hacia el backend (h2c sin tls) — gRPC
+l7:
+  routes:
+    app.local:  { pool: app }
+    api.local:  { addr: 127.0.0.1:8082 }
+    ws.local:   { addr: 127.0.0.1:8084 }
+    grpc.local: { addr: 127.0.0.1:9091, h2: true }
+  default: { addr: 127.0.0.1:8081 }
+
+# Rutas L4: TLS passthrough por SNI (listener :9443). El backend termina TLS.
+l4:
+  routes:
+    app.local: 127.0.0.1:9601
+    api.local: 127.0.0.1:9602
+  default: 127.0.0.1:9601
+
+# Forwards TCP puros: escucha -> upstream (Postgres, MySQL, Redis...).
+tcp_forwards:
+  0.0.0.0:6432: 127.0.0.1:5432

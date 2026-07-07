@@ -1,120 +1,125 @@
-//! Tabla de enrutado L7: hostname (SNI / Host) -> upstream o pool balanceado.
+//! Resolución de destinos a partir de la configuración vigente (hot reload).
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 
+use async_trait::async_trait;
+use pingora::lb::discovery::ServiceDiscovery;
 use pingora::lb::selection::RoundRobin;
-use pingora::lb::LoadBalancer;
+use pingora::lb::{Backend, Backends, LoadBalancer};
+use pingora::Result;
 
-/// Destino al que se reenvía una petición.
-#[derive(Debug, Clone)]
-pub struct Upstream {
-    /// Dirección `ip:puerto` del backend.
-    pub addr: String,
-    /// `true` si la conexión al backend va sobre TLS.
-    pub tls: bool,
-    /// SNI a presentar al backend cuando `tls == true`.
-    pub sni: String,
-    /// `true` si el backend habla HTTP/2 en claro (h2c) — necesario para gRPC.
-    pub h2: bool,
-}
+use crate::config::CfgHandle;
 
-impl Upstream {
-    pub fn plain(addr: &str) -> Self {
-        Self {
-            addr: addr.to_string(),
-            tls: false,
-            sni: String::new(),
-            h2: false,
-        }
-    }
-
-    /// Backend HTTP/2 en claro (h2c), p. ej. un servidor gRPC.
-    pub fn h2c(addr: &str) -> Self {
-        Self {
-            h2: true,
-            ..Self::plain(addr)
-        }
-    }
-}
-
-/// Destino de una ruta: un upstream fijo o un pool balanceado (round-robin
-/// con health checks activos, gestionados por un background service).
-pub enum Target {
-    Single(Upstream),
+/// Destino resuelto para una petición/conexión concreta.
+pub enum Resolved {
+    Single {
+        addr: String,
+        tls: bool,
+        sni: String,
+        h2: bool,
+    },
     Pool {
         lb: Arc<LoadBalancer<RoundRobin>>,
-        /// Opciones de conexión compartidas por todos los backends del pool.
         tls: bool,
         sni: String,
         h2: bool,
     },
 }
 
-impl Target {
-    pub fn pool(lb: Arc<LoadBalancer<RoundRobin>>) -> Self {
-        Self::Pool {
-            lb,
-            tls: false,
-            sni: String::new(),
-            h2: false,
+/// Resuelve hostnames contra la configuración vigente. Los `LoadBalancer`
+/// se crean al arranque (uno por pool) y su pertenencia se actualiza sola
+/// vía discovery; el resto se lee de la config en cada resolución.
+#[derive(Clone)]
+pub struct Resolver {
+    cfg: CfgHandle,
+    pools: HashMap<String, Arc<LoadBalancer<RoundRobin>>>,
+}
+
+impl Resolver {
+    pub fn new(cfg: CfgHandle, pools: HashMap<String, Arc<LoadBalancer<RoundRobin>>>) -> Self {
+        Self { cfg, pools }
+    }
+
+    /// Ruta L7: hostname (SNI o Host, sin puerto) → destino.
+    pub fn resolve_l7(&self, host: Option<&str>) -> Resolved {
+        let cfg = self.cfg.load();
+        let spec = host
+            .map(strip_port)
+            .and_then(|h| cfg.l7.routes.get(&h.to_ascii_lowercase()))
+            .unwrap_or(&cfg.l7.default);
+
+        if let Some(pool_name) = &spec.pool
+            && let Some(lb) = self.pools.get(pool_name)
+        {
+            return Resolved::Pool {
+                lb: lb.clone(),
+                tls: spec.tls,
+                sni: spec.sni.clone(),
+                h2: spec.h2,
+            };
+        }
+        Resolved::Single {
+            // La validación garantiza addr o pool; un pool sin LB (añadido en
+            // caliente) cae aquí con addr vacío y fallará con error claro.
+            addr: spec.addr.clone().unwrap_or_default(),
+            tls: spec.tls,
+            sni: spec.sni.clone(),
+            h2: spec.h2,
         }
     }
+
+    /// Ruta L4 (passthrough): SNI → upstream.
+    pub fn resolve_l4(&self, sni: Option<&str>) -> String {
+        let cfg = self.cfg.load();
+        sni.map(strip_port)
+            .and_then(|h| cfg.l4.routes.get(&h.to_ascii_lowercase()))
+            .unwrap_or(&cfg.l4.default)
+            .clone()
+    }
+
+    /// Upstream vigente de un forward TCP, por su dirección de escucha.
+    pub fn resolve_forward(&self, listen: &str) -> Option<String> {
+        self.cfg.load().tcp_forwards.get(listen).cloned()
+    }
+
+    /// Límite de peticiones/segundo por IP vigente (0 = desactivado).
+    pub fn rate_per_ip(&self) -> isize {
+        self.cfg.load().limits.rate_per_ip
+    }
 }
 
-/// Router por hostname con ruta por defecto.
-pub struct Router {
-    routes: HashMap<String, Target>,
-    default: Target,
+/// Discovery de un pool respaldado por la configuración: cada
+/// `update_frequency` el LoadBalancer relee la lista de backends del YAML.
+pub struct ConfigPoolDiscovery {
+    pool: String,
+    cfg: CfgHandle,
 }
 
-impl Router {
-    pub fn new(routes: HashMap<String, Target>, default: Target) -> Self {
-        Self { routes, default }
+impl ConfigPoolDiscovery {
+    pub fn new(pool: &str, cfg: CfgHandle) -> Box<Self> {
+        Box::new(Self {
+            pool: pool.to_string(),
+            cfg,
+        })
     }
+}
 
-    /// Tabla de ejemplo. `app_pool` balancea `app.local` entre varios
-    /// backends con health checks; el resto son upstreams fijos.
-    pub fn demo(app_pool: Arc<LoadBalancer<RoundRobin>>) -> Self {
-        let mut routes = HashMap::new();
-        routes.insert("app.local".to_string(), Target::pool(app_pool));
-        routes.insert(
-            "api.local".to_string(),
-            Target::Single(Upstream::plain("127.0.0.1:8082")),
-        );
-        routes.insert(
-            "ws.local".to_string(),
-            Target::Single(Upstream::plain("127.0.0.1:8084")),
-        );
-        routes.insert(
-            "grpc.local".to_string(),
-            Target::Single(Upstream::h2c("127.0.0.1:9091")),
-        );
-        Self::new(routes, Target::Single(Upstream::plain("127.0.0.1:8081")))
+#[async_trait]
+impl ServiceDiscovery for ConfigPoolDiscovery {
+    async fn discover(&self) -> Result<(BTreeSet<Backend>, HashMap<u64, bool>)> {
+        let cfg = self.cfg.load();
+        let mut backends = BTreeSet::new();
+        for addr in cfg.pools.get(&self.pool).into_iter().flatten() {
+            backends.insert(Backend::new(addr)?);
+        }
+        Ok((backends, HashMap::new()))
     }
+}
 
-    /// Tabla de ejemplo para el proxy L4 (TLS passthrough): los backends
-    /// hablan TLS directamente con el cliente, el proxy no descifra nada.
-    pub fn l4_demo() -> Self {
-        let mut routes = HashMap::new();
-        routes.insert(
-            "app.local".to_string(),
-            Target::Single(Upstream::plain("127.0.0.1:9601")),
-        );
-        routes.insert(
-            "api.local".to_string(),
-            Target::Single(Upstream::plain("127.0.0.1:9602")),
-        );
-        Self::new(routes, Target::Single(Upstream::plain("127.0.0.1:9601")))
-    }
-
-    /// Resuelve un hostname (sin puerto) a su destino; `None` o hostname
-    /// desconocido caen en la ruta por defecto.
-    pub fn resolve(&self, host: Option<&str>) -> &Target {
-        host.map(strip_port)
-            .and_then(|h| self.routes.get(&h.to_ascii_lowercase()))
-            .unwrap_or(&self.default)
-    }
+/// Crea el `Backends` de un pool a partir de la config.
+pub fn pool_backends(pool: &str, cfg: CfgHandle) -> Backends {
+    Backends::new(ConfigPoolDiscovery::new(pool, cfg))
 }
 
 /// Quita el puerto de un valor de cabecera Host (`app.local:8443` -> `app.local`).

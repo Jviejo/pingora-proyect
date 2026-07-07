@@ -12,24 +12,19 @@ use pingora::proxy::{ProxyHttp, Session};
 use pingora::{Error, HTTPStatus, Result};
 use pingora_limits::rate::Rate;
 
-use crate::routes::{Router, Target};
+use crate::routes::{Resolved, Resolver};
 use crate::sni::ConnectionSni;
 
 pub struct SniProxy {
-    router: Router,
-    /// Peticiones por segundo permitidas por IP; 0 desactiva el límite.
-    rate_limit_rps: isize,
+    resolver: Resolver,
 }
 
 /// Ventana deslizante compartida del rate limiter (1 segundo).
 static RATE_LIMITER: LazyLock<Rate> = LazyLock::new(|| Rate::new(Duration::from_secs(1)));
 
 impl SniProxy {
-    pub fn new(router: Router, rate_limit_rps: isize) -> Self {
-        Self {
-            router,
-            rate_limit_rps,
-        }
+    pub fn new(resolver: Resolver) -> Self {
+        Self { resolver }
     }
 }
 
@@ -83,23 +78,29 @@ impl ProxyHttp for SniProxy {
         let host = ctx.sni.clone().or_else(|| request_host(session));
 
         // `h2` fuerza HTTP/2 hacia el upstream (h2c si no hay TLS) — gRPC lo requiere.
-        let peer = match self.router.resolve(host.as_deref()) {
-            Target::Single(u) => {
-                ctx.upstream = Some(u.addr.clone());
-                let mut peer = HttpPeer::new(&u.addr, u.tls, u.sni.clone());
-                if u.h2 {
+        let peer = match self.resolver.resolve_l7(host.as_deref()) {
+            Resolved::Single { addr, tls, sni, h2 } => {
+                if addr.is_empty() {
+                    return Err(Error::explain(
+                        HTTPStatus(502),
+                        "ruta con pool sin health checks (añadido en caliente); requiere reinicio",
+                    ));
+                }
+                ctx.upstream = Some(addr.clone());
+                let mut peer = HttpPeer::new(&addr, tls, sni);
+                if h2 {
                     peer.options.alpn = ALPN::H2;
                 }
                 peer
             }
-            Target::Pool { lb, tls, sni, h2 } => {
+            Resolved::Pool { lb, tls, sni, h2 } => {
                 // Round-robin entre los backends que el health check da por sanos.
                 let backend = lb.select(b"", 256).ok_or_else(|| {
                     Error::explain(HTTPStatus(502), "sin backends sanos en el pool")
                 })?;
                 ctx.upstream = Some(backend.addr.to_string());
-                let mut peer = HttpPeer::new(backend, *tls, sni.clone());
-                if *h2 {
+                let mut peer = HttpPeer::new(backend, tls, sni);
+                if h2 {
                     peer.options.alpn = ALPN::H2;
                 }
                 peer
@@ -109,8 +110,10 @@ impl ProxyHttp for SniProxy {
     }
 
     /// Rate limiting por IP: ventana deslizante de 1 s; al superarla, 429.
+    /// El límite se lee de la config vigente (hot reload).
     async fn request_filter(&self, session: &mut Session, _ctx: &mut Self::CTX) -> Result<bool> {
-        if self.rate_limit_rps <= 0 {
+        let rate_limit_rps = self.resolver.rate_per_ip();
+        if rate_limit_rps <= 0 {
             return Ok(false);
         }
         let Some(ip) = session
@@ -122,9 +125,9 @@ impl ProxyHttp for SniProxy {
         };
 
         let current = RATE_LIMITER.observe(&ip, 1);
-        if current > self.rate_limit_rps {
+        if current > rate_limit_rps {
             let mut header = ResponseHeader::build(429, None)?;
-            header.insert_header("X-Rate-Limit-Limit", self.rate_limit_rps.to_string())?;
+            header.insert_header("X-Rate-Limit-Limit", rate_limit_rps.to_string())?;
             header.insert_header("Retry-After", "1")?;
             session.set_keepalive(None);
             session.write_response_header(Box::new(header), true).await?;

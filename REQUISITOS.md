@@ -98,10 +98,23 @@ Dependencias Rust: `pingora` (features `proxy`, `openssl`, `lb`),
    la conexión y **sin** tocar el backend.
 
 ### RF-9 · Configuración y operación
-1. Todos los puertos, rutas de certificados, pool y límites por variables de
+1. Puertos, ruta de certificados y fichero de destinos por variables de
    entorno con defaults razonables.
 2. Número de threads configurable (Pingora usa 1 por defecto).
 3. Nivel de log con `RUST_LOG`.
+
+### RF-10 · Destinos en YAML con hot reload
+1. Todos los destinos en un fichero YAML: rutas L7 (con `addr`/`pool`,
+   `tls`, `sni`, `h2`), rutas L4, pools, forwards TCP y límites.
+2. Validación al cargar: `addr`/`pool` excluyentes, pools referenciados
+   existentes, pools no vacíos. Un YAML inválido en la recarga se **rechaza**
+   manteniendo la configuración anterior (y se loguea el motivo).
+3. Watcher en background (mtime) que aplica los cambios en segundos sin
+   reiniciar ni cortar conexiones.
+4. La pertenencia a los pools se actualiza vía `ServiceDiscovery` +
+   `update_frequency` del LoadBalancer (los health checks se conservan).
+5. Documentar qué se aplica en caliente (rutas, backends, límites, upstream
+   de forwards) y qué requiere reinicio graceful (listeners, pools nuevos).
 
 ## 4. Requisitos no funcionales
 

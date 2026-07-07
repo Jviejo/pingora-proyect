@@ -17,7 +17,7 @@ use pingora::server::ShutdownWatch;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
-use crate::routes::{Router, Target};
+use crate::routes::Resolver;
 
 /// Tiempo máximo esperando el ClientHello antes de tratar el tráfico como TCP opaco.
 const PREREAD_TIMEOUT: Duration = Duration::from_secs(10);
@@ -25,12 +25,12 @@ const PREREAD_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_CLIENT_HELLO: usize = 16 * 1024;
 
 pub struct L4SniProxy {
-    router: Router,
+    resolver: Resolver,
 }
 
 impl L4SniProxy {
-    pub fn new(router: Router) -> Self {
-        Self { router }
+    pub fn new(resolver: Resolver) -> Self {
+        Self { resolver }
     }
 }
 
@@ -58,16 +58,7 @@ impl ServerApp for L4SniProxy {
             Err(_) => None, // timeout: tráfico no-TLS o cliente que espera al servidor
         };
 
-        let addr = match self.router.resolve(sni.as_deref()) {
-            Target::Single(u) => u.addr.clone(),
-            Target::Pool { lb, .. } => match lb.select(b"", 256) {
-                Some(backend) => backend.addr.to_string(),
-                None => {
-                    warn!("l4: sin backends sanos en el pool");
-                    return None;
-                }
-            },
-        };
+        let addr = self.resolver.resolve_l4(sni.as_deref());
         let mut upstream = match TcpStream::connect(&addr).await {
             Ok(s) => s,
             Err(e) => {
@@ -96,18 +87,22 @@ impl ServerApp for L4SniProxy {
     }
 }
 
-/// Forward TCP puro hacia un upstream fijo, sin inspeccionar el tráfico.
+/// Forward TCP puro, sin inspeccionar el tráfico.
 ///
 /// Pensado para protocolos que no empiezan con TLS (Postgres, MySQL, Redis,
 /// SMTP...): no hay prelectura ni espera, la conexión se tunela tal cual.
+/// El upstream se relee de la configuración en cada conexión (hot reload);
+/// la dirección de escucha es fija desde el arranque.
 pub struct TcpForward {
-    upstream: String,
+    listen: String,
+    resolver: Resolver,
 }
 
 impl TcpForward {
-    pub fn new(upstream: &str) -> Self {
+    pub fn new(listen: &str, resolver: Resolver) -> Self {
         Self {
-            upstream: upstream.to_string(),
+            listen: listen.to_string(),
+            resolver,
         }
     }
 }
@@ -119,17 +114,23 @@ impl ServerApp for TcpForward {
         mut session: Stream,
         _shutdown: &ShutdownWatch,
     ) -> Option<Stream> {
-        let mut upstream = match TcpStream::connect(&self.upstream).await {
+        let Some(addr) = self.resolver.resolve_forward(&self.listen) else {
+            warn!(
+                "tcp-forward: {} eliminado de la config, conexión rechazada",
+                self.listen
+            );
+            return None;
+        };
+        let mut upstream = match TcpStream::connect(&addr).await {
             Ok(s) => s,
             Err(e) => {
-                warn!("tcp-forward: no se pudo conectar a {}: {e}", self.upstream);
+                warn!("tcp-forward: no se pudo conectar a {addr}: {e}");
                 return None;
             }
         };
         match tokio::io::copy_bidirectional(&mut session, &mut upstream).await {
             Ok((rx, tx)) => info!(
-                "tcp-forward: upstream={} bytes_cliente={rx} bytes_backend={tx}",
-                self.upstream
+                "tcp-forward: upstream={addr} bytes_cliente={rx} bytes_backend={tx}"
             ),
             Err(e) => debug!("tcp-forward: túnel cerrado con error: {e}"),
         }
